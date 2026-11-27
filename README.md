@@ -11,7 +11,7 @@ The service that sends the newsletter. An editor creates a campaign with a subje
 | Message broker | RabbitMQ 4.4 with the management plugin | AMQP on `localhost:5672`, management UI on http://localhost:15672 |
 | Email | Nodemailer over SMTP, Mailpit as the local mail server | SMTP on `localhost:1025`, web UI on http://localhost:8025 |
 
-Docker Compose runs MySQL, RabbitMQ and Mailpit. The API and the worker run on your machine. Mailpit is a mail server for development: it accepts every email and shows it in its web UI instead of delivering it. The API puts each send in a RabbitMQ queue, and the worker takes it from there and sends the emails.
+Docker Compose runs MySQL, RabbitMQ and Mailpit. The API runs on your machine. Mailpit is a mail server for development: it accepts every email and shows it in its web UI instead of delivering it. The application does not use RabbitMQ today.
 
 ## Run it
 
@@ -21,11 +21,10 @@ docker compose up -d
 npm install
 npm run db:migrate
 npm run db:seed
-npm start           # the API
-npm run worker      # in a second terminal: the worker that sends the emails
+npm start
 ```
 
-The API listens on http://localhost:4000. A send waits in RabbitMQ until a worker takes it, so keep at least one worker running. Every email the service sends shows up in Mailpit at http://localhost:8025. The RabbitMQ management UI is at http://localhost:15672; log in with `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from `.env`. Its queues are `campaign.send` (sends waiting for a worker), `campaign.send.retry` (sends waiting for a retry) and `campaign.send.dlq` (sends that were given up). `npm run dev` restarts on file changes. `npm run db:reset` drops, migrates and reseeds.
+The API listens on http://localhost:4000. Every email the service sends shows up in Mailpit at http://localhost:8025. The RabbitMQ management UI is at http://localhost:15672; log in with `RABBITMQ_USER` and `RABBITMQ_PASSWORD` from `.env`. `npm run dev` restarts on file changes. `npm run db:reset` drops, migrates and reseeds.
 
 If a port is taken on your machine, change `DB_PORT`, `RABBITMQ_PORT`, `RABBITMQ_UI_PORT`, `SMTP_PORT` or `MAILPIT_PORT` in `.env` before `docker compose up`.
 
@@ -35,52 +34,33 @@ If a port is taken on your machine, change `DB_PORT`, `RABBITMQ_PORT`, `RABBITMQ
 |---|---|---|
 | GET | `/health` | Database connectivity check |
 | POST | `/api/campaigns` | Create a draft campaign. JSON body with `subject` and `body` |
-| GET | `/api/campaigns/:id` | One campaign with its `status`, `sentCount`, `attempts` and `lastError`. Use it to follow a send |
-| POST | `/api/campaigns/:id/send` | Queue the send to every subscriber. Answers `202 Accepted` with the campaign, a `statusUrl` and a `Location` header |
-
-A campaign's `status` is one of:
-
-| Status | Meaning |
-|---|---|
-| `draft` | Not sent yet. Only a draft can be sent |
-| `pending` | Waiting for a worker, or for a retry after a temporary error |
-| `processing` | A worker is sending it |
-| `completed` | Every subscriber got the email |
-| `failed` | Given up, after a permanent error or the last allowed attempt. `lastError` says why |
-
-`attempts` counts the worker's tries, and `lastError` keeps the latest error, also after a successful retry.
+| GET | `/api/campaigns/:id` | One campaign with its `status` and `sentCount` |
+| POST | `/api/campaigns/:id/send` | Send the campaign to every subscriber |
 
 ```bash
 curl -X POST http://localhost:4000/api/campaigns -H 'Content-Type: application/json' \
      -d '{"subject": "November news", "body": "Our winter collection is out."}'
 ```
 ```json
-{"id":1,"subject":"November news","body":"Our winter collection is out.","status":"draft","attempts":0,"lastError":null,"sentAt":null,"createdAt":"2026-11-05T11:03:27.000Z","updatedAt":"2026-11-05T11:03:27.000Z","sentCount":0}
+{"id":1,"subject":"November news","body":"Our winter collection is out.","status":"draft","sentAt":null,"createdAt":"2026-11-05T11:03:27.000Z","updatedAt":"2026-11-05T11:03:27.000Z","sentCount":0}
 ```
 
 ```bash
 curl -X POST http://localhost:4000/api/campaigns/1/send
 ```
 
-The answer comes right away, with status `202 Accepted`:
+Almost two minutes later:
 
 ```json
-{"id":1,"subject":"November news","body":"Our winter collection is out.","status":"pending","attempts":0,"lastError":null,"sentAt":null,"createdAt":"2026-11-05T11:03:27.000Z","updatedAt":"2026-11-05T11:03:28.000Z","sentCount":0,"statusUrl":"/api/campaigns/1"}
+{"id":1,"subject":"November news","body":"Our winter collection is out.","status":"sent","sentAt":"2026-11-05T11:05:10.000Z","createdAt":"2026-11-05T11:03:27.000Z","updatedAt":"2026-11-05T11:05:10.000Z","sentCount":1000}
 ```
 
-While the worker sends, `GET /api/campaigns/1` shows `processing` and a growing `sentCount`. About two minutes later:
-
-```json
-{"id":1,"subject":"November news","body":"Our winter collection is out.","status":"completed","attempts":1,"lastError":null,"sentAt":"2026-11-05T11:05:10.000Z","createdAt":"2026-11-05T11:03:27.000Z","updatedAt":"2026-11-05T11:05:10.000Z","sentCount":1000}
-```
-
-Errors come back as JSON, `{"error": "...", "details": [...]}`, with status 400, 404 or 409. Sending a campaign that is not a draft answers 409. If RabbitMQ can't be reached, the send answers 500 and the campaign stays a draft.
+Errors come back as JSON, `{"error": "...", "details": [...]}`, with status 400, 404 or 409.
 
 ## Scripts
 
 | Command | What it does |
 |---|---|
-| `npm run worker` | Start a worker that sends the queued campaigns. Ctrl+C or SIGTERM stops it after the current email, and the next worker continues the send |
 | `npm run db:migrate` | Apply migrations |
 | `npm run db:seed` | Insert `SEED_SUBSCRIBERS` subscribers, 1,000 by default. Refuses on a non-empty table |
 | `npm run db:reset` | Drop all tables, migrate and seed again |
@@ -95,11 +75,8 @@ Errors come back as JSON, `{"error": "...", "details": [...]}`, with status 400,
 | `MAIL_FROM` | `newsletter@example.com` | Sender address |
 | `MAIL_DELAY_MS` | `100` | Wait before each email. The production mail provider takes about this long per email, while Mailpit answers instantly |
 | `MAILPIT_PORT` | `8025` | Host port of the Mailpit web UI |
-| `RABBITMQ_HOST` | `127.0.0.1` | RabbitMQ host for the API and the worker |
-| `RABBITMQ_USER`, `RABBITMQ_PASSWORD` | `newsletter` | RabbitMQ login for the API, the worker and the management UI. Docker Compose creates this user on first start |
-| `RABBITMQ_PORT`, `RABBITMQ_UI_PORT` | `5672`, `15672` | Host ports for AMQP and for the management UI |
-| `SEND_MAX_ATTEMPTS` | `5` | How many times the worker tries a send before it ends as `failed` |
-| `SEND_RETRY_BASE_MS` | `10000` | Wait before the first retry. It doubles with each attempt: 10, 20, 40, 80 s by default |
+| `RABBITMQ_USER`, `RABBITMQ_PASSWORD` | `newsletter` | RabbitMQ login, also for the management UI. Docker Compose creates this user on first start |
+| `RABBITMQ_PORT`, `RABBITMQ_UI_PORT` | `5672`, `15672` | Host ports for AMQP and for the management UI. The application does not use RabbitMQ today |
 | `SEED_SUBSCRIBERS` | `1000` | How many subscribers `db:seed` creates |
 | `SQL_LOG` | `0` | `1` prints every SQL query |
 
