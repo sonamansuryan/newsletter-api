@@ -10,7 +10,10 @@ async function get(req, res) {
 }
 
 async function send(req, res) {
-  res.json(await service.sendCampaign(validate.id(req.params.id)));
+  const id = validate.id(req.params.id);
+  const campaign = await service.startSend(id);
+  const statusUrl = `/api/campaigns/${id}`;
+  res.status(202).location(statusUrl).json({ ...campaign, statusUrl });
 }
 
 module.exports = { create, get, send };

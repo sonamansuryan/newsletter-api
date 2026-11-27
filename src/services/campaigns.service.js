@@ -1,5 +1,5 @@
-const { Campaign, Subscriber, Delivery } = require('../models');
-const mailer = require('./mailer');
+const { Campaign, Delivery } = require('../models');
+const queue = require('./queue');
 const { NotFoundError, ConflictError } = require('../utils/errors');
 
 async function findCampaign(id) {
@@ -19,23 +19,24 @@ async function createCampaign(fields) {
   return getCampaign(campaign.id);
 }
 
-async function sendCampaign(id) {
+async function startSend(id) {
   const campaign = await findCampaign(id);
-  if (campaign.status === 'completed') throw new ConflictError(`Campaign ${id} has already been sent`);
 
-  const subscribers = await Subscriber.findAll({ order: [['id', 'ASC']] });
-
-  for (const subscriber of subscribers) {
-    await mailer.send({
-      to: subscriber.email,
-      subject: campaign.subject,
-      text: `Hi ${subscriber.name},\n\n${campaign.body}`,
-    });
-    await Delivery.create({ campaignId: campaign.id, subscriberId: subscriber.id });
+  // Only one request can move a draft to pending, so a campaign is queued at most once.
+  const [changed] = await Campaign.update({ status: 'pending' }, { where: { id, status: 'draft' } });
+  if (changed === 0) {
+    await campaign.reload();
+    throw new ConflictError(`Campaign ${id} is already ${campaign.status}`);
   }
 
-  await campaign.update({ status: 'completed', sentAt: new Date() });
+  try {
+    await queue.publishSend(id);
+  } catch (err) {
+    // RabbitMQ did not take the job, so put the campaign back and let the editor try again.
+    await Campaign.update({ status: 'draft' }, { where: { id, status: 'pending' } });
+    throw err;
+  }
   return getCampaign(id);
 }
 
-module.exports = { getCampaign, createCampaign, sendCampaign };
+module.exports = { getCampaign, createCampaign, startSend };
