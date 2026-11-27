@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node ./src/index.js",
     "dev": "nodemon ./src/index.js",
+    "worker": "node ./src/worker.js",
     "db:migrate": "sequelize-cli db:migrate",
     "db:seed": "node ./scripts/seed.js",
     "db:reset": "sequelize-cli db:migrate:undo:all && sequelize-cli db:migrate && node ./scripts/seed.js"
