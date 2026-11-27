@@ -21,7 +21,7 @@ async function createCampaign(fields) {
 
 async function sendCampaign(id) {
   const campaign = await findCampaign(id);
-  if (campaign.status === 'sent') throw new ConflictError(`Campaign ${id} has already been sent`);
+  if (campaign.status === 'completed') throw new ConflictError(`Campaign ${id} has already been sent`);
 
   const subscribers = await Subscriber.findAll({ order: [['id', 'ASC']] });
 
@@ -34,7 +34,7 @@ async function sendCampaign(id) {
     await Delivery.create({ campaignId: campaign.id, subscriberId: subscriber.id });
   }
 
-  await campaign.update({ status: 'sent', sentAt: new Date() });
+  await campaign.update({ status: 'completed', sentAt: new Date() });
   return getCampaign(id);
 }
 
