@@ -4,7 +4,14 @@ Notes for the review: how to run the new version, how it works, what was measure
 
 ## How to run it
 
-The README's "Run it" steps still apply, with these differences:
+The README's "Run it" steps still apply, with the differences below.
+
+Parts of the README describe the original starter and no longer match the code:
+- "The application does not use RabbitMQ today", in the stack description and in the environment table.
+- The send endpoint, described as sending the campaign to every subscriber, and its example that ends with `"status":"sent"` about two minutes later.
+- The error codes, listed as only 400, 404 or 409. A send can now also answer 500.
+
+The differences:
 
 - **Migrations:** `npm run db:migrate` now also adds the `attempts` and `last_error` columns to `campaigns`.
 - **A worker:** start one in a second terminal with `npm run worker`.
@@ -22,7 +29,7 @@ The README's "Run it" steps still apply, with these differences:
 | `pending` | Waiting for a worker, or for a retry after a temporary error |
 | `processing` | A worker is sending it |
 | `completed` | Every subscriber got the email |
-| `failed` | Given up, after a permanent error or the last allowed attempt. `lastError` says why |
+| `failed` | Given up: after a permanent error, when the last allowed attempt fails, or when a redelivery goes over the attempt limit. `lastError` says why |
 
 New settings, already in `.env.example`. The code has the same defaults:
 
@@ -31,6 +38,8 @@ New settings, already in `.env.example`. The code has the same defaults:
 | `RABBITMQ_HOST` | `127.0.0.1` | RabbitMQ host for the API and the worker |
 | `SEND_MAX_ATTEMPTS` | `5` | Attempts per send before it ends `failed` |
 | `SEND_RETRY_BASE_MS` | `10000` | Wait before the first retry. It doubles with each attempt: 10, 20, 40, 80 s |
+
+The existing `RABBITMQ_USER`, `RABBITMQ_PASSWORD` and `RABBITMQ_PORT` are now used by the API and the worker too.
 
 The RabbitMQ UI shows three queues:
 - `campaign.send`: sends waiting for a worker
@@ -92,14 +101,14 @@ First `npm run db:reset`, then an emptied Mailpit and purged queues. After that,
 - The 3 failure checks ended `failed`, as designed.
 - Mailpit received 8,031 emails, exactly as many as there are delivery rows, so no email was sent twice.
 
-**Also tested during development**, not part of the final rerun:
+**Also tested during development**, not part of the final rerun. Some of these ran on earlier versions of the code, but the logic they test hasn't changed since:
 - **A duplicate message, two workers:** the duplicate was dropped, and the campaign got exactly 1,000 emails.
 - **A takeover, two workers:** a redelivered copy arrived while the first worker was still sending. The second worker took over and the first stopped at its next email: 1,001 emails to 1,000 recipients, so one repeat.
 - **A replaced attempt:** an attempt that had been taken over could not record a retry or a failure.
 - **SIGTERM mid-send:** it behaved like Ctrl+C.
 - **A graceful RabbitMQ restart:** a message held unacked during it came back marked `redelivered`.
 
-**How the counts were taken:**
+**How the counts were taken.** The Mailpit count goes by subject, so it counts one campaign only when every campaign has its own subject. The first command needs `jq`.
 
 ```bash
 # emails in Mailpit for one campaign
@@ -137,7 +146,8 @@ Each limit shows its evidence: **tested**, **not tested** (expected from the des
 |---|---|
 | A permanent rejection fails the whole campaign: one bad address stops the send for everyone after it. Skipping it would need a schema change, outside the README's scope | **Tested** with every recipient rejected: the send failed at the first email. One bad address in the middle takes the same code path, but wasn't tested separately |
 | Every claim uses an attempt, including crashes, takeovers and graceful stops. A long send that is interrupted often can reach the limit of 5 | **Tested:** the outage used 4 attempts. A crash, a Ctrl+C and a takeover each used a second attempt |
-| A crash or a takeover can repeat the email in flight, together with its delivery row, so `sentCount` can read 1,001 | **Tested:** one repeat in the takeover test. None in the four `kill -9` tests |
+| A takeover can repeat the email in flight together with its delivery row, so `sentCount` can read 1,001 | **Tested:** one repeat in the takeover test, with 1,001 emails and 1,001 rows for 1,000 subscribers |
+| A crash can repeat the email in flight, if it was sent but its row not yet written. Mailpit then shows 1,001 while the rows stay 1,000 | **Not tested** as such: none of the four `kill -9` tests hit that moment |
 | A short retry wait can sit behind a longer one, because RabbitMQ only expires messages at the head of a queue. With one message per campaign this rarely matters | **Not tested** |
 | One message holds a whole send. RabbitMQ's 30-minute consumer timeout is reached at about 16,700 subscribers (at 108 ms per email). The channel then closes, the worker exits and the next one continues, using another attempt | **Not tested** |
 | An API crash between marking a campaign `pending` and publishing its message leaves it `pending` with no message | **Not tested** |
