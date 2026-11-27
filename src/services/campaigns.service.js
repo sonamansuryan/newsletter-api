@@ -63,7 +63,8 @@ async function ownsSend(campaign) {
 
 // Sends to every subscriber who has no delivery row for this campaign yet, so a repeated attempt continues where
 // the last one stopped. Before each email it checks that this attempt still owns the send, and stops if not.
-async function deliverCampaign(campaign) {
+// It also stops between two emails once shouldStop() returns true, which the worker uses to shut down.
+async function deliverCampaign(campaign, { shouldStop = () => false } = {}) {
   const alreadyDelivered = `SELECT subscriber_id FROM deliveries WHERE campaign_id = ${sequelize.escape(campaign.id)}`;
   const subscribers = await Subscriber.findAll({
     where: { id: { [Op.notIn]: literal(`(${alreadyDelivered})`) } },
@@ -72,6 +73,7 @@ async function deliverCampaign(campaign) {
 
   let sent = 0;
   for (const subscriber of subscribers) {
+    if (shouldStop()) return { sent, owned: true, stopped: true };
     if (!(await ownsSend(campaign))) return { sent, owned: false };
     await mailer.send({
       to: subscriber.email,

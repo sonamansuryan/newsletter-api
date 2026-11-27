@@ -19,24 +19,38 @@ const retryPolicy = {
   baseDelayMs: Number(process.env.SEND_RETRY_BASE_MS) || 10000,
 };
 
-let channelPromise = null;
+let current = null;
 
 // One connection and one confirm channel per process, opened on first use and then shared.
-// When either one closes, the cached channel is dropped, so the next call opens a new one.
-function getChannel() {
-  if (!channelPromise) {
-    const opening = openChannel(() => {
-      if (channelPromise === opening) channelPromise = null;
+// When either one closes, the cached pair is dropped, so the next call opens a new one.
+function open() {
+  if (!current) {
+    const opening = openConnection(() => {
+      if (current === opening) current = null;
     }).catch((err) => {
-      if (channelPromise === opening) channelPromise = null;
+      if (current === opening) current = null;
       throw err;
     });
-    channelPromise = opening;
+    current = opening;
   }
-  return channelPromise;
+  return current;
 }
 
-async function openChannel(onClose) {
+async function getChannel() {
+  const { channel } = await open();
+  return channel;
+}
+
+// Closes the connection and, with it, the channel. RabbitMQ puts any unacked message back in its queue.
+async function close() {
+  const closing = current;
+  current = null;
+  if (!closing) return;
+  const opened = await closing.catch(() => null);
+  if (opened) await closeQuietly(opened.connection);
+}
+
+async function openConnection(onClose) {
   const connection = await amqp.connect(connectionOptions);
   connection.on('error', (err) => console.error('RabbitMQ connection error:', err.message));
   connection.on('close', (err) => {
@@ -52,7 +66,7 @@ async function openChannel(onClose) {
       closeQuietly(connection);
     });
     await assertQueues(channel);
-    return channel;
+    return { connection, channel };
   } catch (err) {
     closeQuietly(connection);
     throw err;
@@ -101,4 +115,13 @@ function publishRetry(campaignId, delayMs) {
   return publishJob(RETRY_QUEUE, campaignId, { expiration: String(delayMs) });
 }
 
-module.exports = { SEND_QUEUE, RETRY_QUEUE, DEAD_LETTER_QUEUE, retryPolicy, getChannel, publishSend, publishRetry };
+module.exports = {
+  SEND_QUEUE,
+  RETRY_QUEUE,
+  DEAD_LETTER_QUEUE,
+  retryPolicy,
+  getChannel,
+  close,
+  publishSend,
+  publishRetry,
+};

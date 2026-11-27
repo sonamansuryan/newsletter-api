@@ -3,6 +3,12 @@ const { sequelize } = require('./models');
 const queue = require('./services/queue');
 const campaigns = require('./services/campaigns.service');
 
+// Set once the worker consumes, and read by shutdown().
+let consumerChannel = null;
+let consumerTag = null;
+let stopping = false;
+let inFlight = null;
+
 function parseCampaignId(content) {
   try {
     const { campaignId } = JSON.parse(content.toString());
@@ -47,9 +53,15 @@ async function handleMessage(channel, msg) {
   const startedAt = Date.now();
   let result;
   try {
-    result = await campaigns.deliverCampaign(campaign);
+    result = await campaigns.deliverCampaign(campaign, { shouldStop: () => stopping });
   } catch (err) {
     await handleSendError(channel, msg, campaign, err);
+    return;
+  }
+  if (result.stopped) {
+    // Shutting down: the campaign stays processing and the message stays unacked. Closing the connection gives the
+    // message back to RabbitMQ, and the next worker continues the send where this one stopped.
+    console.log(`Campaign ${campaignId}: attempt ${attempt} stopped after ${result.sent} emails, shutting down`);
     return;
   }
   const completed = result.owned && (await campaigns.completeSend(campaign));
@@ -104,32 +116,63 @@ function notClaimedReason(campaign) {
   return `status is ${campaign.status}`;
 }
 
+function onMessage(msg) {
+  if (msg === null) {
+    if (stopping) return;
+    console.error('RabbitMQ cancelled the consumer, exiting.');
+    process.exit(1);
+  }
+  // A message that arrives during shutdown stays unacked, and RabbitMQ takes it back when the connection closes.
+  if (stopping) return;
+  inFlight = handleMessage(consumerChannel, msg)
+    .catch((err) => {
+      // Anything not handled above, such as MySQL being down: stop, and RabbitMQ puts the unacked message back.
+      console.error('Unexpected error, exiting:', err);
+      process.exit(1);
+    })
+    .finally(() => {
+      inFlight = null;
+    });
+}
+
+// Ctrl+C sends SIGINT, a deploy or `kill` sends SIGTERM. Either way the worker stops taking messages, lets the
+// current email and its delivery row finish, closes the connection and exits 0. The campaign stays processing,
+// its unacked message goes back to the queue, and the next worker continues the send.
+async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`${signal} received, stopping after the current email`);
+  if (consumerChannel && consumerTag) {
+    try {
+      await consumerChannel.cancel(consumerTag);
+    } catch {
+      // the channel is already closed
+    }
+  }
+  await inFlight;
+  await queue.close();
+  await sequelize.close();
+  console.log('newsletter-worker stopped');
+  process.exit(0);
+}
+
 async function main() {
   await sequelize.authenticate();
   const channel = await queue.getChannel();
   channel.on('close', () => {
+    if (stopping) return;
     console.error('Lost the RabbitMQ channel, exiting. Unacked messages go back to the queue.');
     process.exit(1);
   });
 
   await channel.prefetch(1);
-  await channel.consume(
-    queue.SEND_QUEUE,
-    (msg) => {
-      if (msg === null) {
-        console.error('RabbitMQ cancelled the consumer, exiting.');
-        process.exit(1);
-      }
-      handleMessage(channel, msg).catch((err) => {
-        // Anything not handled above, such as MySQL being down: stop, and RabbitMQ puts the unacked message back.
-        console.error('Unexpected error, exiting:', err);
-        process.exit(1);
-      });
-    },
-    { noAck: false }
-  );
+  consumerChannel = channel;
+  ({ consumerTag } = await channel.consume(queue.SEND_QUEUE, onMessage, { noAck: false }));
   console.log(`newsletter-worker waiting for messages on ${queue.SEND_QUEUE}`);
 }
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 main().catch((err) => {
   console.error('Worker could not start:', err.message);
