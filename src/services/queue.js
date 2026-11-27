@@ -83,13 +83,22 @@ async function closeQuietly(connection) {
 }
 
 // Publishes a persistent send job and resolves once RabbitMQ confirms that it has the message.
-async function publishSend(campaignId) {
+async function publishJob(queueName, campaignId, extraOptions = {}) {
   const channel = await getChannel();
   const content = Buffer.from(JSON.stringify({ campaignId }));
-  const options = { persistent: true, contentType: 'application/json' };
+  const options = { persistent: true, contentType: 'application/json', ...extraOptions };
   await new Promise((resolve, reject) => {
-    channel.sendToQueue(SEND_QUEUE, content, options, (err) => (err ? reject(err) : resolve()));
+    channel.sendToQueue(queueName, content, options, (err) => (err ? reject(err) : resolve()));
   });
 }
 
-module.exports = { SEND_QUEUE, RETRY_QUEUE, DEAD_LETTER_QUEUE, retryPolicy, getChannel, publishSend };
+function publishSend(campaignId) {
+  return publishJob(SEND_QUEUE, campaignId);
+}
+
+// The retry queue has no consumer: RabbitMQ keeps the message for delayMs, then dead-letters it back to SEND_QUEUE.
+function publishRetry(campaignId, delayMs) {
+  return publishJob(RETRY_QUEUE, campaignId, { expiration: String(delayMs) });
+}
+
+module.exports = { SEND_QUEUE, RETRY_QUEUE, DEAD_LETTER_QUEUE, retryPolicy, getChannel, publishSend, publishRetry };

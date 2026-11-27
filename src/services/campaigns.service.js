@@ -84,13 +84,35 @@ async function deliverCampaign(campaign) {
   return { sent, owned: true };
 }
 
-// Only the attempt that still owns the send can mark it completed.
-async function completeSend(campaign) {
-  const [changed] = await Campaign.update(
-    { status: 'completed', sentAt: new Date() },
-    { where: { id: campaign.id, status: 'processing', attempts: campaign.attempts } }
-  );
+// Ends an attempt with a new status. Only the attempt that still owns the send can do this, so an attempt that
+// was taken over cannot overwrite what the newer one is doing. Returns false when this attempt no longer owns it.
+async function finishAttempt(campaign, values) {
+  const [changed] = await Campaign.update(values, {
+    where: { id: campaign.id, status: 'processing', attempts: campaign.attempts },
+  });
   return changed === 1;
 }
 
-module.exports = { getCampaign, createCampaign, startSend, claimSend, deliverCampaign, completeSend };
+function completeSend(campaign) {
+  return finishAttempt(campaign, { status: 'completed', sentAt: new Date() });
+}
+
+// A temporary failure: the campaign waits as pending until its retry message comes back from the retry queue.
+function scheduleRetry(campaign, reason) {
+  return finishAttempt(campaign, { status: 'pending', lastError: reason });
+}
+
+function failSend(campaign, reason) {
+  return finishAttempt(campaign, { status: 'failed', lastError: reason });
+}
+
+module.exports = {
+  getCampaign,
+  createCampaign,
+  startSend,
+  claimSend,
+  deliverCampaign,
+  completeSend,
+  scheduleRetry,
+  failSend,
+};

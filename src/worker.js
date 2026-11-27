@@ -12,6 +12,10 @@ function parseCampaignId(content) {
   }
 }
 
+function describeError(err) {
+  return err.code ? `${err.code}: ${err.message}` : err.message;
+}
+
 async function handleMessage(channel, msg) {
   const campaignId = parseCampaignId(msg.content);
   if (!campaignId) {
@@ -30,19 +34,68 @@ async function handleMessage(channel, msg) {
   }
 
   const attempt = campaign.attempts;
+  const { maxAttempts } = queue.retryPolicy;
+  if (attempt > maxAttempts) {
+    // Earlier attempts stopped without recording a result, for example because the worker crashed each time.
+    const lastError = campaign.lastError ? `. Last error: ${campaign.lastError}` : '';
+    await giveUp(channel, msg, campaign, `Attempt ${attempt} is over the limit of ${maxAttempts}${lastError}`);
+    return;
+  }
+
   const redelivered = msg.fields.redelivered ? ', redelivered' : '';
   console.log(`Campaign ${campaignId}: attempt ${attempt}${redelivered}, sending`);
   const startedAt = Date.now();
-  const { sent, owned } = await campaigns.deliverCampaign(campaign);
-  const completed = owned && (await campaigns.completeSend(campaign));
+  let result;
+  try {
+    result = await campaigns.deliverCampaign(campaign);
+  } catch (err) {
+    await handleSendError(channel, msg, campaign, err);
+    return;
+  }
+  const completed = result.owned && (await campaigns.completeSend(campaign));
   channel.ack(msg);
 
   const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
   if (completed) {
-    console.log(`Campaign ${campaignId}: completed, ${sent} emails in ${seconds} s`);
+    console.log(`Campaign ${campaignId}: completed, ${result.sent} emails in ${seconds} s`);
   } else {
-    console.log(`Campaign ${campaignId}: attempt ${attempt} stopped after ${sent} emails, a newer attempt took over`);
+    console.log(`Campaign ${campaignId}: attempt ${attempt} stopped after ${result.sent} emails, taken over`);
   }
+}
+
+// A temporary error is retried after a delay that doubles with each attempt, while attempts are left. A permanent
+// one (an SMTP reply that nodemailer marks as permanent, such as 550) or a failed last attempt ends the send.
+async function handleSendError(channel, msg, campaign, err) {
+  const reason = describeError(err);
+  const { maxAttempts, baseDelayMs } = queue.retryPolicy;
+  if (err.permanent || campaign.attempts >= maxAttempts) {
+    await giveUp(channel, msg, campaign, reason);
+    return;
+  }
+
+  if (!(await campaigns.scheduleRetry(campaign, reason))) {
+    ackTakenOver(channel, msg, campaign);
+    return;
+  }
+  const delayMs = baseDelayMs * 2 ** (campaign.attempts - 1);
+  await queue.publishRetry(campaign.id, delayMs);
+  channel.ack(msg);
+  console.log(`Campaign ${campaign.id}: attempt ${campaign.attempts} failed (${reason}), retry in ${delayMs / 1000} s`);
+}
+
+// Marks the send failed, then rejects the message without requeueing, so RabbitMQ moves it to the dead-letter queue.
+async function giveUp(channel, msg, campaign, reason) {
+  if (!(await campaigns.failSend(campaign, reason))) {
+    ackTakenOver(channel, msg, campaign);
+    return;
+  }
+  channel.nack(msg, false, false);
+  console.log(`Campaign ${campaign.id}: failed at attempt ${campaign.attempts} (${reason})`);
+}
+
+function ackTakenOver(channel, msg, campaign) {
+  channel.ack(msg);
+  console.log(`Campaign ${campaign.id}: attempt ${campaign.attempts} was taken over by a newer attempt, message acked`);
 }
 
 function notClaimedReason(campaign) {
@@ -68,8 +121,8 @@ async function main() {
         process.exit(1);
       }
       handleMessage(channel, msg).catch((err) => {
-        // Stop here: RabbitMQ puts the unacked message back, and the next start continues the send.
-        console.error('Send failed, exiting:', err);
+        // Anything not handled above, such as MySQL being down: stop, and RabbitMQ puts the unacked message back.
+        console.error('Unexpected error, exiting:', err);
         process.exit(1);
       });
     },
